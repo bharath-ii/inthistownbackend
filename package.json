@@ -1,0 +1,13 @@
+{
+  "name": "in-this-town-server",
+  "version": "1.0.0",
+  "description": "Real-time WebSocket multiplayer room & leaderboard server for In This Town (AR FPS)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node server.test.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
