@@ -452,6 +452,7 @@ function createGameServer(options = {}) {
           remainingSec: matchDurationSec,
           players: new Map(),
           ammoDrops: [],
+          lastPoseBroadcastAt: 0,
           timerInterval: null
         };
 
@@ -467,7 +468,8 @@ function createGameServer(options = {}) {
           damage: 0,
           shotsFired: 0,
           shotsHit: 0,
-          alive: true
+          alive: true,
+          pose: null
         });
 
         rooms.set(code, room);
@@ -524,7 +526,8 @@ function createGameServer(options = {}) {
           damage: 0,
           shotsFired: 0,
           shotsHit: 0,
-          alive: true
+          alive: true,
+          pose: null
         });
 
         client.roomCode = code;
@@ -574,6 +577,64 @@ function createGameServer(options = {}) {
         break;
       }
 
+      case 'player_pose': {
+        const room = rooms.get(client.roomCode);
+        if (!room) return;
+        const player = room.players.get(client.id);
+        if (!player) return;
+
+        const hasGps = Boolean(msg.hasGps) && Number.isFinite(Number(msg.lat)) && Number.isFinite(Number(msg.lon));
+        const lat = hasGps ? Math.max(-90, Math.min(90, Number(msg.lat))) : 0;
+        const lon = hasGps ? Math.max(-180, Math.min(180, Number(msg.lon))) : 0;
+        const accuracyMeters = Number.isFinite(Number(msg.accuracyMeters)) ? Math.max(0, Math.min(500, Number(msg.accuracyMeters))) : 999;
+        const hasHeading = Boolean(msg.hasHeading) && Number.isFinite(Number(msg.headingDeg));
+        const headingDeg = hasHeading ? (((Number(msg.headingDeg) % 360) + 360) % 360) : 0;
+        const hasOutfitColor = Boolean(msg.hasOutfitColor);
+        const outfitR = hasOutfitColor ? Math.max(0, Math.min(255, Math.round(Number(msg.outfitR) || 0))) : 0;
+        const outfitG = hasOutfitColor ? Math.max(0, Math.min(255, Math.round(Number(msg.outfitG) || 0))) : 0;
+        const outfitB = hasOutfitColor ? Math.max(0, Math.min(255, Math.round(Number(msg.outfitB) || 0))) : 0;
+
+        player.pose = {
+          hasGps,
+          lat,
+          lon,
+          accuracyMeters,
+          hasHeading,
+          headingDeg,
+          hasOutfitColor,
+          outfitR,
+          outfitG,
+          outfitB
+        };
+
+        const now = Date.now();
+        if (now - (room.lastPoseBroadcastAt || 0) >= 180) {
+          room.lastPoseBroadcastAt = now;
+          const poses = [];
+          for (const [, p] of room.players) {
+            const ps = p.pose || {};
+            poses.push({
+              id: p.id,
+              callsign: p.callsign,
+              team: p.team,
+              alive: p.alive,
+              hasGps: Boolean(ps.hasGps),
+              lat: ps.lat || 0,
+              lon: ps.lon || 0,
+              accuracyMeters: ps.accuracyMeters ?? 999,
+              hasHeading: Boolean(ps.hasHeading),
+              headingDeg: ps.headingDeg || 0,
+              hasOutfitColor: Boolean(ps.hasOutfitColor),
+              outfitR: ps.outfitR || 0,
+              outfitG: ps.outfitG || 0,
+              outfitB: ps.outfitB || 0
+            });
+          }
+          broadcastToRoom(room, { type: 'room_poses', poses });
+        }
+        break;
+      }
+
       case 'player_shoot_hit': {
         const room = rooms.get(client.roomCode);
         if (!room || room.state !== 'playing') return;
@@ -582,15 +643,17 @@ function createGameServer(options = {}) {
 
         shooter.shotsFired += 1;
 
+        const hasExplicitTarget = (Number(msg.targetId) > 0) || Boolean(msg.targetCallsign);
         let target = null;
-        if (msg.targetId) {
+        if (Number(msg.targetId) > 0) {
           target = room.players.get(Number(msg.targetId));
+          if (target && target.id === shooter.id) target = null;
         }
         if (!target && msg.targetCallsign) {
           const wanted = String(msg.targetCallsign).trim().toUpperCase();
           target = Array.from(room.players.values()).find((p) => p.id !== shooter.id && p.callsign === wanted);
         }
-        if (!target) {
+        if (!target && !hasExplicitTarget) {
           const candidates = Array.from(room.players.values()).filter(
             (p) => p.id !== shooter.id && p.alive && (room.mode !== 'TEAMS' || p.team !== shooter.team)
           );

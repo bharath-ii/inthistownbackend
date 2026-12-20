@@ -198,13 +198,36 @@ async function runTests() {
     host.sendRawFrame(0x0, true, fragJson.subarray(mid));
     await host.nextMessage((m) => m.type === 'pong');
 
+    // Player pose / GPS + compass + outfit color sync
+    host.send({
+      type: 'player_pose',
+      hasGps: true,
+      lat: 12.9716,
+      lon: 77.5946,
+      accuracyMeters: 5.5,
+      hasHeading: true,
+      headingDeg: 90,
+      hasOutfitColor: true,
+      outfitR: 25,
+      outfitG: 25,
+      outfitB: 30
+    });
+    const posesMsg = await guest.nextMessage((m) => m.type === 'room_poses');
+    const hostPose = posesMsg.poses.find((p) => p.callsign === 'ALLIF');
+    assert.ok(hostPose && hostPose.hasGps && hostPose.hasOutfitColor);
+    assert.strictEqual(hostPose.headingDeg, 90);
+
+    // Explicit invalid targetId must NOT fall back to damaging another player
+    host.send({ type: 'player_shoot_hit', targetId: 99999, damage: 100, isHeadshot: false });
+    await new Promise((r) => setTimeout(r, 80));
+
     host.send({ type: 'end_match' });
     const ended = await host.nextMessage((m) => m.type === 'match_ended');
     assert.strictEqual(ended.results[0].callsign, 'ALLIF');
     assert.strictEqual(ended.results[0].won, true);
     assert.strictEqual(ended.results[0].damage, 520);
     assert.strictEqual(ended.results[0].shotsHit, 2);
-    assert.strictEqual(ended.results[0].shotsFired, 3);
+    assert.strictEqual(ended.results[0].shotsFired, 4);
 
     // Duplicate callsigns in a new lobby must be deduplicated cleanly
     const h2 = await connectTestWs(port);
