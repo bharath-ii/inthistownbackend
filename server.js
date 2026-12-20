@@ -294,6 +294,7 @@ function createGameServer(options = {}) {
   function finishMatch(room, reason = 'time_up') {
     if (!room || room.state !== 'playing') return;
     room.state = 'finished';
+    room.matchGeneration = (room.matchGeneration || 0) + 1;
     if (room.timerInterval) {
       clearInterval(room.timerInterval);
       room.timerInterval = null;
@@ -356,6 +357,7 @@ function createGameServer(options = {}) {
       room.timerInterval = null;
     }
     room.state = 'playing';
+    room.matchGeneration = (room.matchGeneration || 0) + 1;
     room.remainingSec = room.matchDurationSec;
     room.ammoDrops = createAmmoDrops(4);
 
@@ -443,6 +445,7 @@ function createGameServer(options = {}) {
           code,
           mode,
           state: 'lobby',
+          matchGeneration: 0,
           hostId: client.id,
           maxPlayers,
           matchDurationSec,
@@ -488,12 +491,23 @@ function createGameServer(options = {}) {
           sendWsText(client, { type: 'error', message: `Room ${code} not found` });
           return;
         }
+        if (room.state !== 'lobby') {
+          sendWsText(client, { type: 'error', message: `Room ${code} already in progress — wait for next lobby` });
+          return;
+        }
         if (room.players.size >= room.maxPlayers) {
           sendWsText(client, { type: 'error', message: `Room ${code} is full` });
           return;
         }
         removeClientFromRoom(client);
-        const callsign = String(msg.callsign || `PLAYER_${client.id}`).trim().toUpperCase().slice(0, 18);
+        const baseCallsign = String(msg.callsign || `PLAYER_${client.id}`).trim().toUpperCase().slice(0, 18) || `PLAYER_${client.id}`;
+        let callsign = baseCallsign;
+        const existingNames = new Set(Array.from(room.players.values()).map((p) => p.callsign));
+        let suffix = 2;
+        while (existingNames.has(callsign)) {
+          const tail = `_${suffix++}`;
+          callsign = baseCallsign.slice(0, Math.max(1, 18 - tail.length)) + tail;
+        }
         const redCount = Array.from(room.players.values()).filter((p) => p.team === 'RED').length;
         const blueCount = Array.from(room.players.values()).filter((p) => p.team === 'BLUE').length;
         const team = room.mode === 'TEAMS' ? (redCount <= blueCount ? 'RED' : 'BLUE') : 'FFA';
@@ -567,7 +581,6 @@ function createGameServer(options = {}) {
         if (!shooter || !shooter.alive) return;
 
         shooter.shotsFired += 1;
-        shooter.shotsHit += 1;
 
         let target = null;
         if (msg.targetId) {
@@ -587,6 +600,7 @@ function createGameServer(options = {}) {
         if (!target || !target.alive) return;
         if (room.mode === 'TEAMS' && shooter.team === target.team) return;
 
+        shooter.shotsHit += 1;
         const baseDamage = Math.max(1, Math.min(350, parseInt(msg.damage || '36', 10) || 36));
         shooter.damage += baseDamage;
 
@@ -625,8 +639,9 @@ function createGameServer(options = {}) {
             respawnSec: RESPAWN_SECONDS
           });
 
+          const matchGen = room.matchGeneration;
           setTimeout(() => {
-            if (!rooms.has(room.code) || room.state !== 'playing') return;
+            if (!rooms.has(room.code) || room.state !== 'playing' || room.matchGeneration !== matchGen) return;
             const currentTarget = room.players.get(target.id);
             if (!currentTarget) return;
             currentTarget.hp = MAX_HP;
@@ -680,8 +695,9 @@ function createGameServer(options = {}) {
           playerCallsign: client.callsign
         });
 
+        const matchGen = room.matchGeneration;
         setTimeout(() => {
-          if (!rooms.has(room.code) || room.state !== 'playing') return;
+          if (!rooms.has(room.code) || room.state !== 'playing' || room.matchGeneration !== matchGen) return;
           const fresh = createAmmoDrops(1)[0];
           room.ammoDrops = room.ammoDrops.filter((d) => d.active).concat(fresh);
           broadcastToRoom(room, serializeRoomState(room));
@@ -705,12 +721,15 @@ function createGameServer(options = {}) {
 
   function attachWsParser(client) {
     let buffer = Buffer.alloc(0);
+    let fragChunks = [];
+    let fragActive = false;
 
     client.socket.on('data', (chunk) => {
       buffer = Buffer.concat([buffer, chunk]);
       while (buffer.length >= 2) {
         const firstByte = buffer[0];
         const secondByte = buffer[1];
+        const fin = (firstByte & 0x80) !== 0;
         const opcode = firstByte & 0x0f;
         const masked = (secondByte & 0x80) !== 0;
         let payloadLen = secondByte & 0x7f;
@@ -724,6 +743,12 @@ function createGameServer(options = {}) {
           if (buffer.length < 10) return;
           payloadLen = Number(buffer.readBigUInt64BE(2));
           offset = 10;
+        }
+
+        if (payloadLen > 1000000) {
+          client.closed = true;
+          client.socket.destroy();
+          return;
         }
 
         const maskSize = masked ? 4 : 0;
@@ -758,8 +783,23 @@ function createGameServer(options = {}) {
           } catch {}
           continue;
         }
-        if (opcode === 0x1 || opcode === 0x0) {
-          handleWsMessage(client, payload.toString('utf8'));
+        if (opcode === 0x1) {
+          if (fin) {
+            fragChunks = [];
+            fragActive = false;
+            handleWsMessage(client, payload.toString('utf8'));
+          } else {
+            fragChunks = [payload];
+            fragActive = true;
+          }
+        } else if (opcode === 0x0 && fragActive) {
+          fragChunks.push(payload);
+          if (fin) {
+            const full = Buffer.concat(fragChunks);
+            fragChunks = [];
+            fragActive = false;
+            handleWsMessage(client, full.toString('utf8'));
+          }
         }
       }
     });
@@ -878,6 +918,7 @@ function createGameServer(options = {}) {
       ].join('\r\n')
     );
 
+    if (typeof socket.setNoDelay === 'function') socket.setNoDelay(true);
     const clientId = nextClientId++;
     const client = {
       id: clientId,

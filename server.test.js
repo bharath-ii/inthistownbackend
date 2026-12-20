@@ -94,16 +94,19 @@ function connectTestWs(port) {
     socket.on('error', reject);
 
     const client = {
-      send(obj) {
-        const payload = Buffer.from(JSON.stringify(obj), 'utf8');
+      sendRawFrame(opcode, fin, payloadBuf) {
         const mask = crypto.randomBytes(4);
+        const firstByte = (fin ? 0x80 : 0x00) | opcode;
         const header =
-          payload.length < 126
-            ? Buffer.from([0x81, 0x80 | payload.length])
-            : Buffer.from([0x81, 0x80 | 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
-        const masked = Buffer.alloc(payload.length);
-        for (let i = 0; i < payload.length; i++) masked[i] = payload[i] ^ mask[i % 4];
+          payloadBuf.length < 126
+            ? Buffer.from([firstByte, 0x80 | payloadBuf.length])
+            : Buffer.from([firstByte, 0x80 | 126, (payloadBuf.length >> 8) & 0xff, payloadBuf.length & 0xff]);
+        const masked = Buffer.alloc(payloadBuf.length);
+        for (let i = 0; i < payloadBuf.length; i++) masked[i] = payloadBuf[i] ^ mask[i % 4];
         socket.write(Buffer.concat([header, mask, masked]));
+      },
+      send(obj) {
+        this.sendRawFrame(0x1, true, Buffer.from(JSON.stringify(obj), 'utf8'));
       },
       nextMessage(predicate = () => true, timeoutMs = 3000) {
         for (let i = 0; i < messages.length; i++) {
@@ -176,11 +179,45 @@ async function runTests() {
     assert.strictEqual(tagged.attackerCallsign, 'ALLIF');
     assert.strictEqual(tagged.targetCallsign, 'ABBY');
 
+    // Shooting a dead target must NOT inflate shotsHit (2 hits / 3 shots fired = 67% acc)
+    host.send({ type: 'player_shoot_hit', targetCallsign: 'ABBY', damage: 100, isHeadshot: false });
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Late join during active match must be rejected cleanly
+    const lateJoiner = await connectTestWs(port);
+    await lateJoiner.nextMessage((m) => m.type === 'welcome');
+    lateJoiner.send({ type: 'join_room', roomCode: joinedHost.roomCode, callsign: 'ALLIF', weaponId: 'LOCUST' });
+    const lateErr = await lateJoiner.nextMessage((m) => m.type === 'error');
+    assert.ok(lateErr.message.includes('already in progress'));
+    lateJoiner.close();
+
+    // Fragmented WebSocket frame (FIN=false + continuation 0x0 FIN=true)
+    const fragJson = Buffer.from(JSON.stringify({ type: 'ping' }), 'utf8');
+    const mid = Math.floor(fragJson.length / 2);
+    host.sendRawFrame(0x1, false, fragJson.subarray(0, mid));
+    host.sendRawFrame(0x0, true, fragJson.subarray(mid));
+    await host.nextMessage((m) => m.type === 'pong');
+
     host.send({ type: 'end_match' });
     const ended = await host.nextMessage((m) => m.type === 'match_ended');
     assert.strictEqual(ended.results[0].callsign, 'ALLIF');
     assert.strictEqual(ended.results[0].won, true);
     assert.strictEqual(ended.results[0].damage, 520);
+    assert.strictEqual(ended.results[0].shotsHit, 2);
+    assert.strictEqual(ended.results[0].shotsFired, 3);
+
+    // Duplicate callsigns in a new lobby must be deduplicated cleanly
+    const h2 = await connectTestWs(port);
+    const g2 = await connectTestWs(port);
+    await h2.nextMessage((m) => m.type === 'welcome');
+    await g2.nextMessage((m) => m.type === 'welcome');
+    h2.send({ type: 'host_room', callsign: 'PLAYER', mode: 'FREE FOR ALL', weaponId: 'LOCUST', matchDurationSec: 60 });
+    const r2 = await h2.nextMessage((m) => m.type === 'room_joined');
+    g2.send({ type: 'join_room', roomCode: r2.roomCode, callsign: 'PLAYER', weaponId: 'LOCUST' });
+    const st2 = await g2.nextMessage((m) => m.type === 'room_state' && m.players.length === 2);
+    assert.notStrictEqual(st2.players[0].callsign, st2.players[1].callsign);
+    h2.close();
+    g2.close();
 
     const lbRes = await httpRequest(port, 'GET', '/api/leaderboard');
     const lb = JSON.parse(lbRes.body);
